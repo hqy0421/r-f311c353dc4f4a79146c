@@ -1,7 +1,7 @@
 import { findSentence, readEdition } from '../edition/catalog.mjs';
 import { checkCapture, checkDelivery, checkRead } from '../experiments/budgets.mjs';
 
-function packCapture(frame, options, selection, notes, bookmark, plate) {
+function packCapture(frame, options, selection, notes, bookmark, plate, ruler) {
   if (!frame) return null;
   const text = findSentence(options.edition, selection);
   if (!text) return null;
@@ -17,13 +17,14 @@ function packCapture(frame, options, selection, notes, bookmark, plate) {
     geometry: frame.geometry,
     viewport: frame.viewport,
     plate,
+    ruler: ruler ?? null,
     notes,
     bookmark,
   };
 }
 
-export function buildCapture({ frame, options, selection, notes, bookmark, plate }) {
-  return packCapture(frame, options, selection, notes, bookmark, plate);
+export function buildCapture({ frame, options, selection, notes, bookmark, plate, ruler }) {
+  return packCapture(frame, options, selection, notes, bookmark, plate, ruler);
 }
 
 export function createRecord({ run, cost, journey, options, now }) {

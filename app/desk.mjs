@@ -46,7 +46,8 @@ export class Desk {
   #frames;
   #plate;
   #ruler = null;
-  #rulerRequest = 0;
+  #rulerGeneration = 0;
+  #rulerMount = null;
   #manifest = {};
   #bench = 'timeline';
   #trace;
@@ -81,6 +82,7 @@ export class Desk {
     this.#syncInputs();
     this.#drawEdition();
     this.#bind();
+    this.#restoreRuler();
     this.#page.opened();
     this.#frames.start();
     this.#drawReadings();
@@ -128,6 +130,9 @@ export class Desk {
     });
     this.#view.addEventListener('scroll', () => this.#requestDraw(), { passive: true });
     window.addEventListener('resize', () => this.#requestDraw(), { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.#restoreRuler();
+    });
     window.addEventListener('storage', event => {
       if (event.key === 'tlp:records' && ['comparison', 'handover'].includes(this.#bench)) this.#drawBench();
     });
@@ -166,10 +171,101 @@ export class Desk {
 
   #drawEdition() {
     this.#sheet = renderSheet(this.$('sheet-host'), this.#parameters, this.#selected, this.#plate.image);
-    this.#ruler?.attach(this.#sheet);
+    this.#ruler?.attach(this.#sheet, this.#rulerContext());
+    if (this.#ruler) this.#saveRulerIntent(true);
     showContents(this.$('contents'), this.#parameters.edition);
     this.#drawNotes();
     this.#drawCoverage();
+  }
+
+  #rulerContext() {
+    return { edition: this.#parameters.edition, measure: this.#parameters.measure };
+  }
+
+  // 尺子启用意图按当前标签的会话保存：同标签往返纸张规格后即使读页被重建也能恢复，
+  // 新标签/新会话与普通读页一样不会加载校准尺模块。
+  #readRulerIntent() {
+    const saved = this.#store.readSession('ruler', null);
+    return saved && typeof saved === 'object' && saved.enabled === true ? saved : null;
+  }
+
+  #saveRulerIntent(enabled) {
+    this.#store.saveSession('ruler', enabled
+      ? { enabled: true, ...this.#rulerContext(), updatedAt: Date.now() }
+      : { enabled: false, updatedAt: Date.now() });
+  }
+
+  #restoreRuler() {
+    if (this.#ruler || this.#rulerMount) return;
+    if (!this.#readRulerIntent()) return;
+    this.#mountRuler({ restored: true }).catch(() => {});
+  }
+
+  async #waitForSheetReady(generation) {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      if (generation !== this.#rulerGeneration) return false;
+      if (document.visibilityState === 'visible') {
+        const width = this.#sheet?.isConnected ? Math.round(this.#sheet.getBoundingClientRect().width) : 0;
+        if (width > 0) return true;
+      }
+      if (Date.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  }
+
+  #mountRuler({ restored = false } = {}) {
+    if (this.#ruler) return Promise.resolve(this.#ruler);
+    if (this.#rulerMount) return this.#rulerMount;
+    const generation = ++this.#rulerGeneration;
+    const toggle = this.$('toggle-ruler');
+    toggle.disabled = true;
+    const task = (async () => {
+      try {
+        await this.#waitForSheetReady(generation);
+        if (generation !== this.#rulerGeneration || this.#ruler) return null;
+        const feature = await import('../chunks/ruler.mjs');
+        if (generation !== this.#rulerGeneration || this.#ruler || !this.#sheet?.isConnected) return null;
+        // 防御性去重：任何残留的尺面都先移除，保证快速往返/重复触发后只有一把尺。
+        this.#sheet.querySelectorAll('.ruler').forEach(node => node.remove());
+        const ruler = new feature.Ruler(this.#sheet, this.#rulerContext());
+        if (generation !== this.#rulerGeneration) {
+          ruler.remove();
+          return null;
+        }
+        this.#ruler = ruler;
+        toggle.setAttribute('aria-pressed', 'true');
+        this.#saveRulerIntent(true);
+        this.#page.action('ruler-shown', { measure: this.#parameters.measure, restored });
+        return ruler;
+      } catch {
+        this.#say('未能打开校准尺。');
+        toggle.setAttribute('aria-pressed', 'false');
+        return null;
+      } finally {
+        toggle.disabled = false;
+        if (this.#rulerMount === task) this.#rulerMount = null;
+      }
+    })();
+    this.#rulerMount = task;
+    return task;
+  }
+
+  #closeRuler() {
+    this.#rulerGeneration += 1;
+    this.#ruler?.remove();
+    this.#ruler = null;
+    this.$('toggle-ruler').setAttribute('aria-pressed', 'false');
+    this.#saveRulerIntent(false);
+    this.#page.action('ruler-closed', {});
+  }
+
+  #toggleRuler() {
+    if (this.#ruler) {
+      this.#closeRuler();
+      return;
+    }
+    void this.#mountRuler({ restored: false });
   }
 
   #focus(sentence) {
@@ -248,6 +344,7 @@ export class Desk {
       const journey = this.#journeys.arrive(event);
       if (journey) this.#page.action('journey-return', journey);
       this.#drawJourney();
+      this.#restoreRuler();
     }
     this.#requestDraw();
   };
@@ -302,6 +399,7 @@ export class Desk {
     const verdict = checkCapture(frame);
     if (!verdict.pass) return this.#say(verdict.label);
     if (!this.#runs.active) return this.#say('请先开始一轮实验。');
+    const ruler = this.#ruler ? this.#ruler.calibration() : null;
     const capture = buildCapture({
       frame,
       options: this.#parameters,
@@ -309,6 +407,7 @@ export class Desk {
       notes: this.#notes.forProof(this.#parameters.edition, this.#selected),
       bookmark: this.#bookmarks.forPaper(this.#parameters, this.#selected),
       plate: this.#plate.snapshot(),
+      ruler,
     });
     if (!capture || !this.#runs.capture(capture)) return this.#say('这一帧无法登记。');
     this.#page.action('capture-frame', capture);
@@ -368,30 +467,6 @@ export class Desk {
     const comparison = compareRecords(left, right);
     const advice = rerunAdvice(left, right, comparison);
     if (advice) this.#begin('复验 · ' + advice.label);
-  }
-
-  async #toggleRuler() {
-    const activeRequest = ++this.#rulerRequest;
-    const toggle = this.$('toggle-ruler');
-    if (this.#ruler) {
-      this.#ruler.remove();
-      this.#ruler = null;
-      toggle.setAttribute('aria-pressed', 'false');
-      this.#page.action('ruler-closed', {});
-      return;
-    }
-    toggle.disabled = true;
-    try {
-      const feature = await import('../chunks/ruler.mjs');
-      if (activeRequest !== this.#rulerRequest) return;
-      this.#ruler = new feature.Ruler(this.#sheet);
-      toggle.setAttribute('aria-pressed', 'true');
-      this.#page.action('ruler-shown', { measure: this.#parameters.measure });
-    } catch {
-      this.#say('未能打开校准尺。');
-    } finally {
-      toggle.disabled = false;
-    }
   }
 }
 

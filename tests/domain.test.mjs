@@ -5,8 +5,9 @@ import { Notes } from '../edition/notes.mjs';
 import { collectCosts, classifyBuild } from '../experiments/resources.mjs';
 import { checkDelivery, checkCapture, checkRead } from '../experiments/budgets.mjs';
 import { compareRecords } from '../evidence/compare.mjs';
-import { assessRecord, createRecord, parseRecord } from '../evidence/bundle.mjs';
+import { assessRecord, createRecord, parseRecord, buildCapture } from '../evidence/bundle.mjs';
 import { proofHtml } from '../evidence/paper.mjs';
+import { rulerTickValues, RULER_SCALE } from '../chunks/ruler.mjs';
 import { ReaderStore } from '../recovery/storage.mjs';
 import { makePlate, plateType } from '../server/specimens.mjs';
 
@@ -104,4 +105,64 @@ test('plate endpoints select only the three local test specimens', () => {
   assert.match(makePlate('dusk'), /viewBox="0 0 920 420"/);
   assert.notEqual(makePlate('dusk'), makePlate('tide'));
 });
+
+test('paper proof renders an independent scale ruler matching the captured width and ticks', () => {
+  const ruler = {
+    scale: 'css-px', step: 40, major: 80, marginLeft: 16, marginRight: 12,
+    width: 438, surfaceWidth: 340, edition: 'morning', measure: 'narrow', at: 1,
+  };
+  const html = proofHtml({
+    id: 'ruler-calibrated', title: '窄版尺样', imprint: '晨刊初校',
+    proof: {
+      edition: 'morning', measure: 'narrow', section: 'sounding',
+      text: '适合检查窄版样张在折行时的读序。', viewport: [849, 591], ruler, notes: [],
+    },
+  });
+  assert.match(html, /data-ruler-status="calibrated"/);
+  assert.match(html, /data-ruler-width="438" data-ruler-step="40"/);
+  assert.match(html, /<svg class="paper-ruler"[^>]*viewBox="0 0 438 88"/);
+  assert.match(html, /438 CSS px/);
+  assert.match(html, /本次采样实际宽度 438 CSS px/);
+  assert.match(html, /窄版 · 设定版宽 438 CSS px/);
+  const values = rulerTickValues(438);
+  assert.deepEqual(values, [0, 40, 80, 120, 160, 200, 240, 280, 320, 360, 400]);
+  for (const value of values) {
+    const x = RULER_SCALE.marginLeft + value;
+    assert.ok(html.includes('x1="' + x + '"'), 'missing tick at x=' + x);
+    if (value % RULER_SCALE.major === 0) assert.ok(html.includes('>' + value + '</text>'), 'missing label ' + value);
+  }
+  assert.equal((html.match(/class="ruler-tick(?: major)?"/g) || []).length, values.length);
+});
+
+test('paper proof leaves the ruler explicitly blank when calibration is unfinished', () => {
+  for (const ruler of [undefined, null, { width: 'not-a-width' }, { step: 40 }]) {
+    const html = proofHtml({
+      id: 'ruler-blank', title: '未校准样本', imprint: '晨刊初校',
+      proof: {
+        edition: 'morning', measure: 'wide', section: 'entrance',
+        text: '没有打开校准尺就取样。', viewport: [849, 591], ruler, notes: [],
+      },
+    });
+    assert.match(html, /data-ruler-status="uncalibrated"/);
+    assert.match(html, /class="paper-ruler-blank" data-ruler="blank"/);
+    assert.match(html, /未完成校准/);
+    assert.match(html, /标尺留空/);
+    assert.doesNotMatch(html, /<svg class="paper-ruler"/);
+    assert.doesNotMatch(html, /ruler-tick/);
+  }
+});
+
+test('capture packs the live ruler calibration and defaults to blank', () => {
+  const frame = { at: 1, frames: 3, area: 1, viewport: [849, 591], geometry: [0, 90, 438, 55] };
+  const options = { edition: 'morning', measure: 'narrow', profile: 'quick' };
+  const calibrated = buildCapture({
+    frame, options, selection: 'mark', notes: [], bookmark: null, plate: null,
+    ruler: { width: 438, step: 40, major: 80, marginLeft: 16, marginRight: 12, measure: 'narrow' },
+  });
+  assert.equal(calibrated.ruler.width, 438);
+  assert.equal(calibrated.measure, 'narrow');
+  const plain = buildCapture({ frame, options, selection: 'mark', notes: [], bookmark: null, plate: null });
+  assert.equal(plain.ruler, null);
+});
+
 
